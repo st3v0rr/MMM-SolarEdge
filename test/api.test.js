@@ -91,7 +91,7 @@ test("V2 Basic does not request live power", async () => {
 
 
 test("cache TTL starts when the request starts, not after a slow response", async () => {
-  const ttl = 1000 * 60 * 60 * 2;
+  const ttl = 1000 * 60 * 180;
   let calls = 0;
   const instance = Object.assign({}, helper, {
     apiCache: {},
@@ -111,7 +111,7 @@ test("cache TTL starts when the request starts, not after a slow response", asyn
   instance.apiCache["overview@42"].at -= ttl;
   assert.equal((await instance.provideCached("overview", cfg)).calls, 2);
 });
-test("two-hour backend cache shares Basic reads across clients", async () => {
+test("backend cache shares Basic reads across clients", async () => {
   let calls = 0;
   const instance = Object.assign({}, helper, {
     apiCache: {}, provide: async () => ({ serial: ++calls })
@@ -122,6 +122,75 @@ test("two-hour backend cache shares Basic reads across clients", async () => {
   assert.equal((await instance.provideCached("dayEnergy", cfg)).serial, 2);
   assert.equal((await instance.provideCached("details", cfg)).serial, 3);
   assert.equal((await instance.provideCached("details", cfg)).serial, 3);
-  instance.apiCache["overview@42"].at -= 1000 * 60 * 60 * 2;
+  instance.apiCache["overview@42"].at -= 1000 * 60 * 180;
   assert.equal((await instance.provideCached("overview", cfg)).serial, 4);
+  instance.apiCache["dayEnergy@42"].at -= 1000 * 60 * 44;
+  assert.equal((await instance.provideCached("dayEnergy", cfg)).serial, 2);
+  instance.apiCache["dayEnergy@42"].at -= 1000 * 60;
+  assert.equal((await instance.provideCached("dayEnergy", cfg)).serial, 5);
+});
+
+test("default cache durations stay within the free tier with room for restarts", () => {
+  const minutes = helper.cacheMinutes({});
+  assert.deepEqual(minutes, { dayEnergy: 45, overview: 180 });
+  assert.equal(Math.round(helper.monthlyCalls(minutes)), 1736);
+});
+
+test("cache durations that would overspend fall back to the defaults", () => {
+  const instance = Object.assign({}, helper, { cacheWarned: false });
+  const warn = console.warn;
+  const warnings = [];
+  console.warn = (message) => warnings.push(message);
+  try {
+    assert.deepEqual(instance.cacheMinutes({ cacheMinutesDayEnergy: 30, cacheMinutesOverview: 120 }),
+      { dayEnergy: 45, overview: 180 });
+    assert.deepEqual(instance.cacheMinutes({ cacheMinutesDayEnergy: "abc" }), { dayEnergy: 45, overview: 180 });
+    assert.deepEqual(instance.cacheMinutes({ cacheMinutesDayEnergy: 0 }), { dayEnergy: 45, overview: 180 });
+    assert.deepEqual(instance.cacheMinutes({ cacheMinutesDayEnergy: 60, cacheMinutesOverview: 240 }),
+      { dayEnergy: 60, overview: 240 });
+    const higher = instance.cacheMinutes({ monthlyCallLimit: 4000, cacheMinutesDayEnergy: 20, cacheMinutesOverview: 120 });
+    assert.deepEqual(higher, { dayEnergy: 20, overview: 120 });
+    const lower = instance.cacheMinutes({ monthlyCallLimit: 1000 });
+    assert.ok(instance.monthlyCalls(lower) <= 900 + 1e-9);
+    assert.ok(lower.dayEnergy > 45 && lower.overview > 180);
+  } finally { console.warn = warn; }
+  assert.equal(warnings.length, 1);
+});
+
+test("browser payload cannot shorten the cache", async () => {
+  const seen = [];
+  const instance = Object.assign({}, helper, {
+    inFlight: {}, skipped: {}, apiCache: {}, apiPending: {},
+    getServerModuleConfig: () => ({ siteId: "42", dataSource: "api" }),
+    provide: async (_endpoint, cfg) => { seen.push(cfg); return {}; },
+    sendSocketNotification: () => {}
+  });
+  await instance.socketNotificationReceived("MMM-SolarEdge-NOTIFICATION_SOLAREDGE_OVERVIEW_DATA_REQUESTED", {
+    config: { cacheMinutesDayEnergy: 1, cacheMinutesOverview: 1, monthlyCallLimit: 1e9 }
+  });
+  assert.equal(seen[0].cacheMinutesDayEnergy, undefined);
+  assert.equal(seen[0].cacheMinutesOverview, undefined);
+  assert.equal(seen[0].monthlyCallLimit, undefined);
+});
+
+test("overview takes today's production from a fresher dayEnergy read", async () => {
+  const dayEnergy = (value) => ({ energyDetails: { meters: [{ type: "Production", values: [{ value }] }] } });
+  const overview = { overview: { lastDayData: { energy: 1000 }, lastMonthData: { energy: 50000 }, lastYearData: { energy: 900000 } } };
+  let today = 1500;
+  const instance = Object.assign({}, helper, {
+    apiCache: {}, apiPending: {},
+    provide: async (endpoint) => (endpoint === "overview" ? overview : dayEnergy(today))
+  });
+  const cfg = { siteId: "42" };
+  assert.equal((await instance.provideCached("overview", cfg)).overview.lastDayData.energy, 1000);
+  instance.apiCache["overview@42"].at -= 1000; // the dayEnergy read below is newer
+  await instance.provideCached("dayEnergy", cfg);
+  const fresh = await instance.provideCached("overview", cfg);
+  assert.equal(fresh.overview.lastDayData.energy, 1500);
+  assert.equal(fresh.overview.lastMonthData.energy, 50000);
+  assert.equal(overview.overview.lastDayData.energy, 1000, "cached overview must not be mutated");
+  today = null;
+  instance.apiCache["dayEnergy@42"].at -= 1000 * 60 * 45;
+  await instance.provideCached("dayEnergy", cfg);
+  assert.equal((await instance.provideCached("overview", cfg)).overview.lastDayData.energy, 1000);
 });

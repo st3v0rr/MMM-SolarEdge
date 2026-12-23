@@ -31,6 +31,16 @@ const SHARED_ENDPOINTS = ["details", "overview", "dayEnergy"];
 const SHARE_TOKEN_HEADER = "X-MMM-SolarEdge-Token";
 const UPSTREAM_TIMEOUT = 15000;
 
+/* How long Basic API results are reused. Today's figures (dayEnergy, one
+ * call) move visibly during the day, the day/month/year production totals
+ * (overview, three calls) barely do, so the cheap one is refreshed more often.
+ * The defaults cost 1,736 calls in a 31-day month, leaving ten percent of the
+ * 2,000-call free tier for restarts (five calls each). */
+const CACHE_DEFAULTS = { dayEnergy: 45, overview: 180, monthlyCallLimit: 2000 };
+const CALL_LIMIT_SHARE = 0.9;
+const MINUTES_PER_LONG_MONTH = 31 * 24 * 60;
+const CALLS_PER_REFRESH = { dayEnergy: 1, overview: 3 };
+
 /* Which site the mock data describes, selected via the mockData option. */
 const MOCK_VARIANTS = {
   pv: "currentPowerFlowPv.json",
@@ -133,6 +143,9 @@ module.exports = NodeHelper.create({
       upstreamUrl,
       shareData: server.shareData === true,
       shareToken: server.shareToken,
+      cacheMinutesDayEnergy: server.cacheMinutesDayEnergy,
+      cacheMinutesOverview: server.cacheMinutesOverview,
+      monthlyCallLimit: server.monthlyCallLimit,
       modbus: { ...browserConfig?.modbus, ...server.modbus, host: server.modbus?.host },
       // The browser payload is untrusted; only the on-server MagicMirror
       // config may select a reverse proxy that receives the bearer token.
@@ -226,11 +239,77 @@ module.exports = NodeHelper.create({
     );
   },
 
-  // Cache Basic API results per site across browser clients and follower
-  // instances. The two-hour floor also protects the shared monthly credit
-  // pool from fast client timers. Upstream reads cost no credits and are not
-  // cached here, so followers pick up a refresh on their next poll.
+  /* ----------------------------------------------------------------- cache */
+
+  /* Worst case: every refresh happens the moment the cache expires, all
+   * month long. */
+  monthlyCalls: function (minutes) {
+    return Object.keys(CALLS_PER_REFRESH).reduce(
+      (sum, endpoint) => sum + (MINUTES_PER_LONG_MONTH / minutes[endpoint]) * CALLS_PER_REFRESH[endpoint], 0);
+  },
+
+  /* Cache durations from the server config, checked against the monthly call
+   * limit. Durations that would overspend fall back to the defaults, which
+   * are stretched further if the limit is lower than the free tier. The
+   * cache is the only thing standing between client timers and the credit
+   * pool, so it must never be configurable into overspending. */
+  cacheMinutes: function (config) {
+    const number = (value, fallback) => (value === undefined || value === null ? fallback : Number(value));
+    const limit = number(config.monthlyCallLimit, CACHE_DEFAULTS.monthlyCallLimit);
+    const wanted = {
+      dayEnergy: number(config.cacheMinutesDayEnergy, CACHE_DEFAULTS.dayEnergy),
+      overview: number(config.cacheMinutesOverview, CACHE_DEFAULTS.overview)
+    };
+    const budget = (Number.isFinite(limit) && limit > 0 ? limit : CACHE_DEFAULTS.monthlyCallLimit) * CALL_LIMIT_SHARE;
+    const valid = Object.values(wanted).every((minutes) => Number.isFinite(minutes) && minutes > 0);
+    if (valid && this.monthlyCalls(wanted) <= budget) return wanted;
+    const defaults = { dayEnergy: CACHE_DEFAULTS.dayEnergy, overview: CACHE_DEFAULTS.overview };
+    const stretch = Math.max(1, this.monthlyCalls(defaults) / budget);
+    const used = { dayEnergy: defaults.dayEnergy * stretch, overview: defaults.overview * stretch };
+    if (!this.cacheWarned) {
+      this.cacheWarned = true;
+      console.warn(
+        "[MMM-SolarEdge] cacheMinutesDayEnergy/cacheMinutesOverview would exceed " +
+          Math.round(CALL_LIMIT_SHARE * 100) + "% of " + Math.round(budget / CALL_LIMIT_SHARE) +
+          " calls per month or are invalid; using " + Math.ceil(used.dayEnergy) + " and " +
+          Math.ceil(used.overview) + " minutes (" + Math.round(this.monthlyCalls(used)) + " calls in a 31-day month)"
+      );
+    }
+    return used;
+  },
+
+  cacheTtl: function (endpoint, config) {
+    if (endpoint === "details") return Infinity;
+    return this.cacheMinutes(config)[endpoint] * 60 * 1000;
+  },
+
+  /* The overview's "today" comes from the three-call energy request, which
+   * is refreshed least often. The one-call dayEnergy request carries the same
+   * figure, so a fresher copy of it replaces the stale one; otherwise the two
+   * views would disagree about today's production for hours. */
   provideCached: function (endpoint, config) {
+    const result = this.fetchCached(endpoint, config);
+    if (endpoint !== "overview" || config.mockData || config.upstreamUrl) return result;
+    return result.then((data) => this.withFreshDay(data, config));
+  },
+
+  withFreshDay: function (data, config) {
+    const overview = this.apiCache && this.apiCache["overview@" + config.siteId];
+    const day = this.apiCache && this.apiCache["dayEnergy@" + config.siteId];
+    if (!overview || !day || day.at <= overview.at || !data || !data.overview) return data;
+    const meters = (day.data && day.data.energyDetails && day.data.energyDetails.meters) || [];
+    const production = meters.find((meter) => meter.type === "Production");
+    const energy = production && production.values && production.values[0] && production.values[0].value;
+    if (!Number.isFinite(energy)) return data;
+    return { ...data, overview: { ...data.overview, lastDayData: { ...data.overview.lastDayData, energy } } };
+  },
+
+  // Cache Basic API results per site across browser clients and follower
+  // instances. Client timers may poll as often as they like; the cache
+  // durations alone decide how many credits are spent. Upstream reads cost
+  // no credits and are not cached here, so followers pick up a refresh on
+  // their next poll.
+  fetchCached: function (endpoint, config) {
     if (config.mockData || endpoint === "currentPower" || config.upstreamUrl) {
       return this.provide(endpoint, config);
     }
@@ -238,7 +317,7 @@ module.exports = NodeHelper.create({
     this.apiCache ||= {};
     this.apiPending ||= {};
     const cached = this.apiCache[key];
-    const ttl = endpoint === "details" ? Infinity : 1000 * 60 * 60 * 2;
+    const ttl = this.cacheTtl(endpoint, config);
     if (cached && Date.now() - cached.at < ttl) return Promise.resolve(cached.data);
     // Followers and the local frontend may ask at the same moment the cache
     // expires; they all wait for one SolarEdge request instead of each
@@ -248,9 +327,8 @@ module.exports = NodeHelper.create({
     const request = Promise.resolve()
       .then(() => this.provide(endpoint, config))
       .then((data) => {
-        // Start the TTL with the request, not its response. Otherwise a poll
-        // scheduled exactly two hours later hits the just-unexpired cache and
-        // the next real update only happens four hours after startup.
+        // Start the TTL with the request, not its response, so a slow
+        // response does not push every later refresh back by its duration.
         this.apiCache[key] = { at: startedAt, data };
         return data;
       })

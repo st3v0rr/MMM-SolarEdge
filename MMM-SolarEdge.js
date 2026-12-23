@@ -15,9 +15,9 @@ Module.register("MMM-SolarEdge", {
     clientId: undefined,
     clientSecret: undefined,
     redirectUri: "http://localhost:8080/oauth/callback",
-    //Two hours plus cache timing margin against the API, 15 minutes when
-    //reading from another mirror via upstreamUrl. Set in sanitizeConfig.
-    updateIntervalBasicData: undefined,
+    //How often the frontend asks its backend. Credits are protected by the
+    //backend cache (cacheMinutesDayEnergy/cacheMinutesOverview), not by this.
+    updateIntervalBasicData: 1000 * 60 * 15,
     portalUrl: "https://monitoringapi.solaredge.com/v2",
     //Share this mirror's cached API data with other mirrors on the LAN.
     shareData: false,
@@ -82,16 +82,7 @@ Module.register("MMM-SolarEdge", {
       if (this.config.showOverview || this.config.showDayEnergy) {
         setTimeout(() => {
           this.getBasicData();
-          // Give the backend's two-hour cache five minutes to expire even
-          // if the previous request arrived later over the socket. Without
-          // this margin a slightly early tick can show stale data until the
-          // following cycle (roughly four hours after startup). Followers do
-          // not cache, so they need no margin.
-          const margin = this.config.upstreamUrl ? 0 : 1000 * 60 * 5;
-          setInterval(
-            () => this.getBasicData(),
-            this.config.updateIntervalBasicData + margin
-          );
+          setInterval(() => this.getBasicData(), this.config.updateIntervalBasicData);
         }, this.startupJitter * 2);
       }
     }
@@ -146,21 +137,14 @@ Module.register("MMM-SolarEdge", {
       console.warn("MMM-SolarEdge: modbus.host is not set, falling back to the monitoring API");
       this.config.dataSource = "api";
     }
-    // V2 Basic costs four credits per complete energy poll. Do not schedule
-    // a fast frontend timer even though the backend also caches for two hours.
-    // Reading from a sharing mirror costs no credits, so followers poll more
-    // often and pick up the sharing mirror's refresh soon after it happens.
+    // The backend cache decides how many V2 credits are spent; this timer
+    // only decides how soon a refreshed value reaches the screen. The floor
+    // keeps socket and upstream traffic reasonable.
     const upstream = Boolean(this.config.upstreamUrl);
-    const basicFloor = upstream ? 1000 * 60 * 5 : 1000 * 60 * 60 * 2;
-    const basicDefault = upstream ? 1000 * 60 * 15 : 1000 * 60 * 60 * 2;
-    if (this.config.updateIntervalBasicData === undefined) {
-      this.config.updateIntervalBasicData = basicDefault;
-    } else if (!Number.isFinite(this.config.updateIntervalBasicData) ||
-        this.config.updateIntervalBasicData < basicFloor) {
-      console.warn(upstream
-        ? "MMM-SolarEdge: invalid or too-fast basic polling; using 15 minutes for upstream reads"
-        : "MMM-SolarEdge: invalid or too-fast basic polling; using two hours for V2 credits");
-      this.config.updateIntervalBasicData = basicDefault;
+    if (!Number.isFinite(this.config.updateIntervalBasicData) ||
+        this.config.updateIntervalBasicData < 1000 * 60 * 5) {
+      console.warn("MMM-SolarEdge: invalid or too-fast basic polling; using 15 minutes");
+      this.config.updateIntervalBasicData = 1000 * 60 * 15;
     }
     if (!Number.isFinite(this.config.updateInterval) || this.config.updateInterval < 1000) {
       console.warn("MMM-SolarEdge: invalid or too-fast Modbus polling; using 5000 ms");
