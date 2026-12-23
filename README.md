@@ -57,8 +57,7 @@ power or a simulated flow. Configure Modbus/TCP for live power. If Modbus is
 selected without `modbus.host`, the module warns and falls back to the monitoring API.
 Modbus live readings work without OAuth credentials. If `clientId` or
 `clientSecret` is missing, the cloud overview and energy views are disabled;
-API-only mode instead reports incomplete configuration. The two-hour V2
-polling minimum is applied after a Modbus-to-API fallback; `updateInterval`
+API-only mode instead reports incomplete configuration. `updateInterval`
 controls only Modbus reads and is reset to 5000 ms if invalid or below 1000 ms.
 
 The API defaults to `https://monitoringapi.solaredge.com/v2`. If `portalUrl`
@@ -69,25 +68,32 @@ proxy, so it must be under your control and must forward V2 paths and headers.
 Browser-provided URL overrides are ignored. An existing V1-only reverse proxy
 must be upgraded to forward `/v2` before cloud data can work.
 
-Basic energy polls roughly every two hours by default (a two-hour minimum plus
-five minutes of timing margin so the backend cache has expired): each cycle
-costs four V2 calls (three production-energy ranges and one daily overview),
-plus one site-details call at startup. That is about 46 energy calls per day
-and up to 1,384 in a continuously running 30-day period, plus one details call.
-With a 2,000-credit/month free tier, this leaves about 615 credits for restarts
-and other users of the allowance. The backend caches each endpoint per site for
-at least two hours and details for its lifetime, so multiple browser clients
-share the same results instead of multiplying calls. A restart clears the cache
-and adds another initial batch; other apps or sites sharing the allowance also
-consume credits. Do not set `updateIntervalBasicData` below two hours; the
-backend enforces a two-hour floor for API reads. Check your actual allowance
-and usage in the portal. OAuth token exchange costs are not included here.
-Only mock fixtures are used in automated tests; no paid API requests are made.
+The backend cache alone decides how many V2 calls are spent; the frontend asks
+its backend every 15 minutes (`updateIntervalBasicData`) and is served from the
+cache in between. Today's figures and the long-term totals are cached separately,
+because they cost different amounts and change at different speeds:
+
+| Data                                   | Calls per refresh | Cached for (default)               | Calls in a 31-day month |
+|----------------------------------------|-------------------|------------------------------------|-------------------------|
+| Today's overview (day energy view)     | 1                 | 45 min (`cacheMinutesDayEnergy`)   | 992                     |
+| Day/month/year production (overview)   | 3                 | 180 min (`cacheMinutesOverview`)   | 744                     |
+| Site details                           | 1                 | until restart                      | 1 per restart           |
+
+That is at most 1,736 calls a month, leaving about 260 of the 2,000-call free
+tier for restarts (five calls each, a restart clears the cache). The overview's
+"today" value is taken from the more often refreshed day energy read, so both
+views agree. Durations that would need more than 90% of `monthlyCallLimit`
+(default 2,000) are ignored with a warning in the log and the defaults are used,
+stretched further if the limit is lower. These three options are read from the
+server-side config only. Other apps or sites sharing the allowance also consume
+credits; check your actual allowance and usage in the portal. OAuth token
+exchange costs are not included here. Only mock fixtures are used in automated
+tests; no paid API requests are made.
 
 ### Several mirrors on one site
 
 Every mirror that talks to SolarEdge itself spends its own share of the monthly
-credits: five mirrors use roughly five times the 1,384 calls above, far beyond
+credits: five mirrors use roughly five times the 1,736 calls above, far beyond
 the free tier. Caching in a reverse proxy does not help much, because energy
 requests carry the current time and every mirror sends its own bearer token.
 
@@ -131,6 +137,7 @@ On **every other mirror**, no `clientId`, `clientSecret` or OAuth setup:
 
 Followers poll the sharing mirror every 15 minutes by default (`updateIntervalBasicData`,
 minimum 5 minutes), so they show a refresh shortly after the sharing mirror fetched it.
+The cache options above are set on the sharing mirror only.
 Concurrent requests that arrive while the cache refreshes wait for the same SolarEdge
 request, so credit use stays that of a single mirror however many followers there are.
 Live power is not shared: a follower can still read Modbus/TCP itself with
@@ -187,7 +194,10 @@ delivering fresher data.
 | `siteId`                          | *Required* The Site ID of the SolarEdge system you wish to monitor, which can be found in the Dashboard https://monitoring.solaredge.com
 | `dataSource`                      | *Optional* `"api"` (default, energy-only) or `"modbus"` (live power plus energy); missing Modbus host falls back to API
 | `updateInterval`                  | *Optional* How often the power flow is fetched, default is 5000. Applied as is over Modbus. Modbus only
-| `updateIntervalBasicData`         | *Optional* Overview and energy poll interval, default/minimum two hours; shorter or invalid values are reset to two hours (backend cache also enforces this floor, plus five minutes of frontend timing margin). With `upstreamUrl`: default 15 minutes, minimum 5 minutes
+| `updateIntervalBasicData`         | *Optional* How often the frontend asks its backend (or the sharing mirror) for overview and energy data, default 15 minutes, minimum 5 minutes. Costs no credits; the backend cache decides when SolarEdge is called
+| `cacheMinutesDayEnergy`           | *Optional, server side* How long today's overview is reused, default 45 (1 call per refresh)
+| `cacheMinutesOverview`            | *Optional, server side* How long day/month/year production is reused, default 180 (3 calls per refresh)
+| `monthlyCallLimit`                | *Optional, server side* Your monthly V2 call allowance, default 2000. Cache durations needing more than 90% of it are rejected
 | `shareData`                       | *Optional* Serve this mirror's cached API data to other mirrors, default is false. See [Several mirrors on one site](#several-mirrors-on-one-site)
 | `upstreamUrl`                     | *Optional* Address of a mirror with `shareData: true`, e.g. `http://192.168.1.10:8080`. API data is then read from there instead of SolarEdge, without OAuth credentials
 | `shareToken`                      | *Optional* Shared secret checked by the sharing mirror; set the same value on both sides
@@ -265,7 +275,7 @@ updating your production mirror:
    ```
 
    **Leave the SSH connection open.** In the browser on that **same computer**, open `http://localhost:8080/oauth/start` and finish the SolarEdge consent in the same browser profile. Do **not** open `http://192.168.1.100:8080/oauth/start`: the OAuth routes accept only `localhost:8080`, and the registered callback also points to `localhost:8080`. Local port 8080 must be free on the browser computer; changing just the tunnel's local port will not match the registered callback. Do not put your SSH password in this file or the module config. A ten-minute one-use state cookie binds the flow. A rejected or expired flow needs a fresh `/oauth/start`. On success the helper saves the token file; every refresh rotates and persists it. If persistence fails after an exchange, reauthorize; the previous token may already be invalid.
-6. **Verify** Modbus live values (if configured) and V2 day/month/year energy data. Watch server logs and developer-portal credits. Basic polling defaults to about two hours and five minutes. Changing client credentials or losing the token requires reauthorization.
+6. **Verify** Modbus live values (if configured) and V2 day/month/year energy data. Watch server logs and developer-portal credits. Today's values refresh every 45 minutes, day/month/year totals every 3 hours. Changing client credentials or losing the token requires reauthorization.
 
 If SolarEdge says **“We couldn't verify your account” before returning to the
 callback**, first try the homeowner login associated with the site. If it still

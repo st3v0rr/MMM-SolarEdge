@@ -20,7 +20,7 @@ function moduleWith(config) {
 test("default API mode renders energy without live power polling", () => {
   const { module, notifications } = moduleWith({});
   module.start();
-  assert.equal(module.config.updateIntervalBasicData, 2 * 60 * 60 * 1000);
+  assert.equal(module.config.updateIntervalBasicData, 15 * 60 * 1000);
   assert.equal(module.config.dataSource, "api");
   assert.equal(module.getTemplate(), "templates/energy.njk");
   assert.ok(!notifications.some(n => n.includes("CURRENTPOWER")));
@@ -36,7 +36,7 @@ test("basic polling timer starts with the first request, not before startup jitt
   assert.ok(firstBasic);
   firstBasic.callback();
   assert.equal(intervals.length, 1);
-  assert.equal(intervals[0].delay, module.config.updateIntervalBasicData + 5 * 60 * 1000);
+  assert.equal(intervals[0].delay, 15 * 60 * 1000);
   assert.ok(notifications.some(n => n.includes("OVERVIEW_DATA_REQUESTED")));
 });
 test("polling intervals and missing OAuth settings are validated after Modbus fallback", () => {
@@ -44,7 +44,7 @@ test("polling intervals and missing OAuth settings are validated after Modbus fa
     updateInterval: 0, updateIntervalBasicData: 1 });
   noAuth.module.start();
   assert.equal(noAuth.module.config.updateInterval, 5000);
-  assert.equal(noAuth.module.config.updateIntervalBasicData, 7200000);
+  assert.equal(noAuth.module.config.updateIntervalBasicData, 15 * 60 * 1000);
   assert.equal(noAuth.module.config.showOverview, false);
   assert.equal(noAuth.module.config.showDayEnergy, false);
   assert.equal(noAuth.module.canFetchBasicData(), false);
