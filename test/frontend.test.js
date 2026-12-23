@@ -65,3 +65,30 @@ test("missing Modbus host falls back to API; configured Modbus still polls", () 
   assert.equal(live.notifications.length, 1);
   assert.match(live.notifications[0], /CURRENTPOWER/);
 });
+test("follower mode needs no OAuth credentials and polls upstream every 15 minutes", () => {
+  const { module, notifications, timers, intervals } = moduleWith({ siteId: undefined, clientId: undefined,
+    clientSecret: undefined, upstreamUrl: "http://192.168.1.10:8080" });
+  module.start();
+  assert.equal(module.configComplete(), true);
+  assert.equal(module.canFetchBasicData(), true);
+  assert.equal(module.config.updateIntervalBasicData, 15 * 60 * 1000);
+  assert.equal(module.getTemplate(), "templates/energy.njk");
+  timers.find(t => t.delay === module.startupJitter * 2).callback();
+  assert.equal(intervals[0].delay, 15 * 60 * 1000);
+  timers.find(t => t.delay === module.startupJitter).callback();
+  assert.ok(notifications.some(n => n.includes("DETAILS_DATA_REQUESTED")));
+  const tooFast = moduleWith({ upstreamUrl: "http://192.168.1.10:8080", updateIntervalBasicData: 1000 });
+  tooFast.module.start();
+  assert.equal(tooFast.module.config.updateIntervalBasicData, 15 * 60 * 1000);
+  const custom = moduleWith({ upstreamUrl: "http://192.168.1.10:8080", updateIntervalBasicData: 10 * 60 * 1000 });
+  custom.module.start();
+  assert.equal(custom.module.config.updateIntervalBasicData, 10 * 60 * 1000);
+});
+test("follower with Modbus keeps cloud views without local OAuth credentials", () => {
+  const { module } = moduleWith({ clientId: undefined, clientSecret: undefined, dataSource: "modbus",
+    modbus: { host: "localhost" }, upstreamUrl: "http://192.168.1.10:8080" });
+  module.start();
+  assert.equal(module.config.showOverview, true);
+  assert.equal(module.config.showDayEnergy, true);
+  assert.equal(module.config.updateIntervalBasicData, 15 * 60 * 1000);
+});

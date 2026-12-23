@@ -15,8 +15,17 @@ Module.register("MMM-SolarEdge", {
     clientId: undefined,
     clientSecret: undefined,
     redirectUri: "http://localhost:8080/oauth/callback",
-    updateIntervalBasicData: 1000 * 60 * 60 * 2, //every two hours, plus cache timing margin
+    //Two hours plus cache timing margin against the API, 15 minutes when
+    //reading from another mirror via upstreamUrl. Set in sanitizeConfig.
+    updateIntervalBasicData: undefined,
     portalUrl: "https://monitoringapi.solaredge.com/v2",
+    //Share this mirror's cached API data with other mirrors on the LAN.
+    shareData: false,
+    //Read API data from a sharing mirror instead of SolarEdge, e.g.
+    //"http://192.168.1.10:8080". No OAuth credentials are needed then.
+    upstreamUrl: undefined,
+    //Optional shared secret, set to the same value on both sides.
+    shareToken: undefined,
     //"api" reads everything from the SolarEdge monitoring API,
     //"modbus" reads the live power flow straight from the inverters instead.
     dataSource: "api",
@@ -76,10 +85,12 @@ Module.register("MMM-SolarEdge", {
           // Give the backend's two-hour cache five minutes to expire even
           // if the previous request arrived later over the socket. Without
           // this margin a slightly early tick can show stale data until the
-          // following cycle (roughly four hours after startup).
+          // following cycle (roughly four hours after startup). Followers do
+          // not cache, so they need no margin.
+          const margin = this.config.upstreamUrl ? 0 : 1000 * 60 * 5;
           setInterval(
             () => this.getBasicData(),
-            this.config.updateIntervalBasicData + 1000 * 60 * 5
+            this.config.updateIntervalBasicData + margin
           );
         }, this.startupJitter * 2);
       }
@@ -89,9 +100,10 @@ Module.register("MMM-SolarEdge", {
   },
 
   // Cloud energy and details need Site Access credentials even with Modbus;
-  // mock data is served locally without credentials.
+  // mock data is served locally without credentials, upstream data by the
+  // sharing mirror.
   canFetchBasicData: function () {
-    return Boolean(this.config.mockData) ||
+    return Boolean(this.config.mockData) || Boolean(this.config.upstreamUrl) ||
       (Boolean(this.config.siteId) && Boolean(this.config.clientId) && Boolean(this.config.clientSecret));
   },
 
@@ -136,11 +148,19 @@ Module.register("MMM-SolarEdge", {
     }
     // V2 Basic costs four credits per complete energy poll. Do not schedule
     // a fast frontend timer even though the backend also caches for two hours.
-    const basicFloor = 1000 * 60 * 60 * 2;
-    if (!Number.isFinite(this.config.updateIntervalBasicData) ||
+    // Reading from a sharing mirror costs no credits, so followers poll more
+    // often and pick up the sharing mirror's refresh soon after it happens.
+    const upstream = Boolean(this.config.upstreamUrl);
+    const basicFloor = upstream ? 1000 * 60 * 5 : 1000 * 60 * 60 * 2;
+    const basicDefault = upstream ? 1000 * 60 * 15 : 1000 * 60 * 60 * 2;
+    if (this.config.updateIntervalBasicData === undefined) {
+      this.config.updateIntervalBasicData = basicDefault;
+    } else if (!Number.isFinite(this.config.updateIntervalBasicData) ||
         this.config.updateIntervalBasicData < basicFloor) {
-      console.warn("MMM-SolarEdge: invalid or too-fast basic polling; using two hours for V2 credits");
-      this.config.updateIntervalBasicData = basicFloor;
+      console.warn(upstream
+        ? "MMM-SolarEdge: invalid or too-fast basic polling; using 15 minutes for upstream reads"
+        : "MMM-SolarEdge: invalid or too-fast basic polling; using two hours for V2 credits");
+      this.config.updateIntervalBasicData = basicDefault;
     }
     if (!Number.isFinite(this.config.updateInterval) || this.config.updateInterval < 1000) {
       console.warn("MMM-SolarEdge: invalid or too-fast Modbus polling; using 5000 ms");
@@ -148,7 +168,7 @@ Module.register("MMM-SolarEdge", {
     }
     // Modbus live readings need no OAuth. Suppress optional cloud views when
     // the Site Access credentials are absent; API-only mode cannot run then.
-    if (!this.config.mockData && (!this.config.clientId || !this.config.clientSecret)) {
+    if (!this.config.mockData && !upstream && (!this.config.clientId || !this.config.clientSecret)) {
       if (this.config.dataSource === "modbus") {
         if (this.config.showOverview || this.config.showDayEnergy) {
           console.warn("MMM-SolarEdge: no OAuth client credentials; hiding cloud energy views; Modbus live power remains available");
@@ -278,11 +298,12 @@ Module.register("MMM-SolarEdge", {
     if (this.config.mockData) {
       return true; //mock data is served without talking to anything
     }
-    if (!this.config.siteId) {
+    const upstream = Boolean(this.config.upstreamUrl);
+    if (!this.config.siteId && !upstream) {
       return false;
     }
     if (this.config.dataSource === "api") {
-      return Boolean(this.config.clientId && this.config.clientSecret);
+      return upstream || Boolean(this.config.clientId && this.config.clientSecret);
     }
     return Boolean(this.config.modbus.host);
   },

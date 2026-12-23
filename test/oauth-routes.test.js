@@ -28,7 +28,7 @@ function setup(now = Date.now) {
   return { file, store, app, call, exchanges, cleanup };
 }
 
-test("MagicMirror helper installs both routes through setExpressApp", () => {
+test("MagicMirror helper installs OAuth and sharing routes through setExpressApp", () => {
   const original = Module._load;
   Module._load = function (name, ...args) {
     if (name === "node_helper") return { create: (obj) => obj };
@@ -40,7 +40,7 @@ test("MagicMirror helper installs both routes through setExpressApp", () => {
   const app = { get: (route) => paths.push(route) };
   helper.setExpressApp(app);
   assert.equal(helper.expressApp, app);
-  assert.deepEqual(paths, ["/oauth/start", "/oauth/callback"]);
+  assert.deepEqual(paths, ["/oauth/start", "/oauth/callback", "/MMM-SolarEdge/shared/:endpoint"]);
 });
 
 test("authorization roundtrip saves private rotating tokens and rejects replay", async () => {
