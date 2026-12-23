@@ -84,6 +84,63 @@ backend enforces a two-hour floor for API reads. Check your actual allowance
 and usage in the portal. OAuth token exchange costs are not included here.
 Only mock fixtures are used in automated tests; no paid API requests are made.
 
+### Several mirrors on one site
+
+Every mirror that talks to SolarEdge itself spends its own share of the monthly
+credits: five mirrors use roughly five times the 1,384 calls above, far beyond
+the free tier. Caching in a reverse proxy does not help much, because energy
+requests carry the current time and every mirror sends its own bearer token.
+
+Instead, let one mirror fetch the data and share it with the others. Only that
+mirror needs OAuth credentials and the token file; the others read its cached
+results over the LAN, which costs no credits.
+
+On the **sharing mirror** (it keeps its normal SolarEdge configuration):
+
+```js
+{
+    module: 'MMM-SolarEdge',
+    position: 'lower_third',
+    config: {
+        siteId: "12345",
+        clientId: "...",
+        clientSecret: "...",
+        shareData: true,
+        shareToken: "some-long-random-string" //optional, recommended
+    }
+}
+```
+
+The other mirrors must be able to reach it, so in the sharing mirror's
+`config/config.js` set `address: "0.0.0.0"` and add the other mirrors' IP
+addresses to `ipWhitelist` (MagicMirror applies the whitelist to all module
+routes).
+
+On **every other mirror**, no `clientId`, `clientSecret` or OAuth setup:
+
+```js
+{
+    module: 'MMM-SolarEdge',
+    position: 'lower_third',
+    config: {
+        upstreamUrl: "http://192.168.1.10:8080", //the sharing mirror
+        shareToken: "some-long-random-string"   //same value as there
+    }
+}
+```
+
+Followers poll the sharing mirror every 15 minutes by default (`updateIntervalBasicData`,
+minimum 5 minutes), so they show a refresh shortly after the sharing mirror fetched it.
+Concurrent requests that arrive while the cache refreshes wait for the same SolarEdge
+request, so credit use stays that of a single mirror however many followers there are.
+Live power is not shared: a follower can still read Modbus/TCP itself with
+`dataSource: "modbus"`.
+
+`upstreamUrl` and `shareData` are read from the server-side config only, a browser
+cannot switch them on. Like `clientSecret`, `shareToken` is part of the module config
+that MagicMirror serves to browsers, so it keeps out casual requests from other LAN
+devices but is no substitute for `ipWhitelist`.
+
 ### `dataSource: "modbus"`
 
 The live power flow is read straight from the inverters over Modbus/TCP, with no rate limit and
@@ -130,7 +187,10 @@ delivering fresher data.
 | `siteId`                          | *Required* The Site ID of the SolarEdge system you wish to monitor, which can be found in the Dashboard https://monitoring.solaredge.com
 | `dataSource`                      | *Optional* `"api"` (default, energy-only) or `"modbus"` (live power plus energy); missing Modbus host falls back to API
 | `updateInterval`                  | *Optional* How often the power flow is fetched, default is 5000. Applied as is over Modbus. Modbus only
-| `updateIntervalBasicData`         | *Optional* Overview and energy poll interval, default/minimum two hours; shorter or invalid values are reset to two hours (backend cache also enforces this floor, plus five minutes of frontend timing margin)
+| `updateIntervalBasicData`         | *Optional* Overview and energy poll interval, default/minimum two hours; shorter or invalid values are reset to two hours (backend cache also enforces this floor, plus five minutes of frontend timing margin). With `upstreamUrl`: default 15 minutes, minimum 5 minutes
+| `shareData`                       | *Optional* Serve this mirror's cached API data to other mirrors, default is false. See [Several mirrors on one site](#several-mirrors-on-one-site)
+| `upstreamUrl`                     | *Optional* Address of a mirror with `shareData: true`, e.g. `http://192.168.1.10:8080`. API data is then read from there instead of SolarEdge, without OAuth credentials
+| `shareToken`                      | *Optional* Shared secret checked by the sharing mirror; set the same value on both sides
 | `showOverview`                    | *Optional* Enables/disables the long term data view, default is true
 | `showDayEnergy`                   | *Optional* Enables/disables the day energy data view, default is true
 | `decimal`                         | *Optional* The decimal symbol that will be used to display numbers. Possible values are "comma" or "period". Default is *comma*.

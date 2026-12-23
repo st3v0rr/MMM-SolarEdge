@@ -1,4 +1,4 @@
-/* global __dirname, fetch */
+/* global __dirname, fetch, AbortSignal */
 /* MagicMirror²
  * Node Helper: MMM-SolarEdge
  *
@@ -14,12 +14,22 @@
 var NodeHelper = require("node_helper");
 var fs = require("fs");
 var path = require("path");
+var crypto = require("crypto");
 
 var SolarEdgeModbus = require("./lib/solaredge-modbus");
 const siteAccess = require("./lib/site-access");
 const oauthRoutes = require("./lib/oauth-routes");
 
 const NOTIFICATION_PREFIX = "MMM-SolarEdge-NOTIFICATION_SOLAREDGE_";
+
+/* One instance (shareData: true) talks to SolarEdge and hands its cached
+ * results to the others (upstreamUrl), so several mirrors on one site spend
+ * the monthly credit pool once and need only one set of OAuth credentials.
+ * Live power is not shared: Modbus has no credit limit and stays local. */
+const SHARED_PATH = "/MMM-SolarEdge/shared";
+const SHARED_ENDPOINTS = ["details", "overview", "dayEnergy"];
+const SHARE_TOKEN_HEADER = "X-MMM-SolarEdge-Token";
+const UPSTREAM_TIMEOUT = 15000;
 
 /* Which site the mock data describes, selected via the mockData option. */
 const MOCK_VARIANTS = {
@@ -54,6 +64,7 @@ module.exports = NodeHelper.create({
   setExpressApp: function (app) {
     this.expressApp = app;
     oauthRoutes.install(app);
+    app.get(SHARED_PATH + "/:endpoint", (req, res) => this.serveShared(req, res));
   },
 
   getServerModuleConfig: function () {
@@ -65,6 +76,7 @@ module.exports = NodeHelper.create({
     this.inFlight = {}; // per site id and endpoint
     this.skipped = {};
     this.apiCache = {};
+    this.apiPending = {};
   },
 
   stop: function () {
@@ -85,21 +97,10 @@ module.exports = NodeHelper.create({
      * anyway would queue work that is never worked off again: the backlog only
      * grows, and the frontend ends up being served answers to requests made
      * hours ago. Dropping the poll instead keeps the data current. */
-    // Socket payloads are browser-controlled. Never use them to choose the
-    // destination for a request carrying server-side OAuth credentials.
-    const server = this.getServerModuleConfig();
-    if (!server.siteId) return;
-    const config = {
-      ...payload.config,
-      ...server,
-      siteId: server.siteId,
-      modbus: { ...payload.config?.modbus, ...server.modbus, host: server.modbus?.host },
-      // The browser payload is untrusted; only the on-server MagicMirror
-      // config may select a reverse proxy that receives the bearer token.
-      portalUrl: server.portalUrl || "https://monitoringapi.solaredge.com/v2"
-    };
+    const config = this.serverConfig(payload && payload.config);
+    if (!config) return;
     if (endpoint === "currentPower" && (config.dataSource !== "modbus" || !config.modbus.host)) return;
-    const key = endpoint + "@" + config.siteId;
+    const key = endpoint + "@" + (config.upstreamUrl ? "upstream" : config.siteId);
     if (this.inFlight[key]) {
       this.reportSkip(key, endpoint);
       return;
@@ -115,6 +116,98 @@ module.exports = NodeHelper.create({
     } finally {
       delete this.inFlight[key];
     }
+  },
+
+  /* Socket payloads are browser-controlled. Never use them to choose the
+   * destination for a request carrying server-side OAuth credentials, nor the
+   * instance that is trusted to supply data. Returns null when the server
+   * config names neither a site nor an upstream instance. */
+  serverConfig: function (browserConfig) {
+    const server = this.getServerModuleConfig();
+    const upstreamUrl = server.upstreamUrl || undefined;
+    if (!server.siteId && !upstreamUrl) return null;
+    return {
+      ...browserConfig,
+      ...server,
+      siteId: server.siteId,
+      upstreamUrl,
+      shareData: server.shareData === true,
+      shareToken: server.shareToken,
+      modbus: { ...browserConfig?.modbus, ...server.modbus, host: server.modbus?.host },
+      // The browser payload is untrusted; only the on-server MagicMirror
+      // config may select a reverse proxy that receives the bearer token.
+      portalUrl: server.portalUrl || "https://monitoringapi.solaredge.com/v2"
+    };
+  },
+
+  /* ---------------------------------------------------------------- shared */
+
+  /* Serves this instance's cached Basic API results to follower instances.
+   * Requests from followers go through the same per-site cache as the local
+   * frontend, so any number of followers costs no extra credits. */
+  serveShared: async function (req, res) {
+    res.set("Cache-Control", "no-store");
+    let config;
+    try {
+      config = this.serverConfig();
+    } catch (error) {
+      return res.status(503).json({ error: "unavailable" });
+    }
+    // An instance that itself reads from upstream does not re-share, which
+    // rules out loops between two misconfigured mirrors.
+    if (!config || !config.shareData || config.upstreamUrl || !config.siteId) {
+      return res.status(404).json({ error: "sharing disabled" });
+    }
+    const endpoint = req.params.endpoint;
+    if (!SHARED_ENDPOINTS.includes(endpoint)) {
+      return res.status(404).json({ error: "unknown endpoint" });
+    }
+    if (config.shareToken && !this.shareTokenMatches(req.get(SHARE_TOKEN_HEADER), config.shareToken)) {
+      return res.status(401).json({ error: "invalid share token" });
+    }
+    if (!config.mockData && (!config.clientId || !config.clientSecret)) {
+      return res.status(503).json({ error: "no OAuth credentials on the sharing instance" });
+    }
+    try {
+      return res.json(await this.provideCached(endpoint, config));
+    } catch (error) {
+      console.error("[MMM-SolarEdge] shared " + endpoint + ": request failed (check private backend credentials and connectivity)");
+      return res.status(502).json({ error: "request failed" });
+    }
+  },
+
+  shareTokenMatches: function (given, expected) {
+    if (typeof given !== "string") return false;
+    const digest = (value) => crypto.createHash("sha256").update(String(value)).digest();
+    return crypto.timingSafeEqual(digest(given), digest(expected));
+  },
+
+  readUpstream: async function (endpoint, config) {
+    const headers = { Accept: "application/json" };
+    if (config.shareToken) headers[SHARE_TOKEN_HEADER] = String(config.shareToken);
+    const response = await fetch(this.buildUpstreamUrl(endpoint, config), {
+      headers,
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT)
+    });
+    if (!response.ok) {
+      throw new Error("MMM-SolarEdge upstream request failed: HTTP " + response.status);
+    }
+    return response.json();
+  },
+
+  /* Accepts either the mirror's base address ("http://mirror1:8080") or the
+   * full shared path, so both spellings in the config work. */
+  buildUpstreamUrl: function (endpoint, config) {
+    if (!SHARED_ENDPOINTS.includes(endpoint)) {
+      throw new Error("Endpoint " + endpoint + " is not shared by upstream instances");
+    }
+    const url = new URL(config.upstreamUrl);
+    if (!(["http:", "https:"].includes(url.protocol)) || url.username || url.password || url.search || url.hash) {
+      throw new Error("Invalid upstreamUrl in server config");
+    }
+    let base = url.pathname.replace(/\/+$/, "");
+    if (!base.endsWith(SHARED_PATH)) base += SHARED_PATH;
+    return url.origin + base + "/" + endpoint;
   },
 
   /* A single skipped poll means nothing, the next one delivers. A run of them
@@ -133,23 +226,39 @@ module.exports = NodeHelper.create({
     );
   },
 
-  // Cache Basic API results per site across browser clients. The two-hour
-  // floor also protects the shared monthly credit pool from fast client timers.
+  // Cache Basic API results per site across browser clients and follower
+  // instances. The two-hour floor also protects the shared monthly credit
+  // pool from fast client timers. Upstream reads cost no credits and are not
+  // cached here, so followers pick up a refresh on their next poll.
   provideCached: function (endpoint, config) {
-    if (config.mockData || endpoint === "currentPower") return this.provide(endpoint, config);
+    if (config.mockData || endpoint === "currentPower" || config.upstreamUrl) {
+      return this.provide(endpoint, config);
+    }
     const key = endpoint + "@" + config.siteId;
     this.apiCache ||= {};
+    this.apiPending ||= {};
     const cached = this.apiCache[key];
     const ttl = endpoint === "details" ? Infinity : 1000 * 60 * 60 * 2;
     if (cached && Date.now() - cached.at < ttl) return Promise.resolve(cached.data);
+    // Followers and the local frontend may ask at the same moment the cache
+    // expires; they all wait for one SolarEdge request instead of each
+    // spending credits on its own.
+    if (this.apiPending[key]) return this.apiPending[key];
     const startedAt = Date.now();
-    return Promise.resolve(this.provide(endpoint, config)).then((data) => {
-      // Start the TTL with the request, not its response. Otherwise a poll
-      // scheduled exactly two hours later hits the just-unexpired cache and
-      // the next real update only happens four hours after startup.
-      this.apiCache[key] = { at: startedAt, data };
-      return data;
-    });
+    const request = Promise.resolve()
+      .then(() => this.provide(endpoint, config))
+      .then((data) => {
+        // Start the TTL with the request, not its response. Otherwise a poll
+        // scheduled exactly two hours later hits the just-unexpired cache and
+        // the next real update only happens four hours after startup.
+        this.apiCache[key] = { at: startedAt, data };
+        return data;
+      })
+      .finally(() => {
+        delete this.apiPending[key];
+      });
+    this.apiPending[key] = request;
+    return request;
   },
 
   provide: function (endpoint, config) {
@@ -158,6 +267,9 @@ module.exports = NodeHelper.create({
     }
     if (config.dataSource === "modbus" && endpoint === "currentPower") {
       return this.getModbus(config).readPowerFlow();
+    }
+    if (config.upstreamUrl) {
+      return this.readUpstream(endpoint, config);
     }
     return this.readApi(endpoint, config);
   },
