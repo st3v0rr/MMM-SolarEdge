@@ -2,6 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
+const path = require("node:path");
+const nunjucks = require("nunjucks");
 const source = fs.readFileSync(require.resolve("../MMM-SolarEdge.js"), "utf8");
 function moduleWith(config) {
   let module;
@@ -28,6 +30,55 @@ test("default API mode renders energy without live power polling", () => {
   module.dataNotificationOverview = { overview: { lastDayData: { energy: 1000 }, lastMonthData: { energy: 2000 }, lastYearData: { energy: 3000 } } };
   assert.equal(module.getTemplateData().lifeTimeData.today, "1,00");
 });
+// MagicMirror resolves templates against the module's root directory, not
+// the directory of the current template. Exercise the actual Nunjucks render.
+function renderModule(module) {
+  const env = new nunjucks.Environment(
+    new nunjucks.FileSystemLoader(path.dirname(require.resolve("../package.json"))),
+    { trimBlocks: true, lstripBlocks: true }
+  );
+  const translations = require("../translations/en.json");
+  env.addFilter("translate", (key) => translations[key]);
+  return env.render(module.getTemplate(), module.getTemplateData());
+}
+
+test("API energy template resolves its parent and renders energy totals", () => {
+  const { module } = moduleWith({ decimal: "period" });
+  module.start();
+  module.updateDom = () => {};
+  module.socketNotificationReceived(
+    "MMM-SolarEdge-NOTIFICATION_SOLAREDGE_OVERVIEW_DATA_RECEIVED",
+    require("../mock/overview.json")
+  );
+  module.socketNotificationReceived(
+    "MMM-SolarEdge-NOTIFICATION_SOLAREDGE_DAY_ENERGY_DATA_RECEIVED",
+    require("../mock/dayEnergy.json")
+  );
+  const html = renderModule(module);
+  assert.match(html, /solaredge-container/);
+  assert.match(html, /5\.37 kWh/);
+  assert.match(html, /16\.65 kWh/);
+  assert.doesNotMatch(html, /solaredge-parent-pv/);
+});
+
+test("Modbus PV templates still resolve their parent and render power flow", () => {
+  for (const [fixture, cssClass] of [
+    ["currentPowerFlowPv.json", "solaredge-parent-pv-only"],
+    ["currentPowerFlowPvBattery.json", "solaredge-parent-pv-battery"]
+  ]) {
+    const { module } = moduleWith({ dataSource: "modbus", modbus: { host: "localhost" } });
+    module.start();
+    module.updateDom = () => {};
+    module.socketNotificationReceived(
+      "MMM-SolarEdge-NOTIFICATION_SOLAREDGE_CURRENTPOWER_DATA_RECEIVED",
+      require(path.join("../mock", fixture))
+    );
+    const html = renderModule(module);
+    assert.ok(html.includes(cssClass));
+    assert.match(html, /solaredge-container/);
+  }
+});
+
 test("basic polling timer starts with the first request, not before startup jitter", () => {
   const { module, notifications, timers, intervals } = moduleWith({});
   module.start();
